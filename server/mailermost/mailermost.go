@@ -66,6 +66,15 @@ func (p *Poller) Poll() {
 	}
 }
 
+// postIDNotFoundError reports an email that contains no link to a post.
+type postIDNotFoundError struct {
+	body string
+}
+
+func (e *postIDNotFoundError) Error() string {
+	return fmt.Sprintf("failed to find postID in email body: %v", e.body)
+}
+
 type replyToBatchError struct {
 	Message string
 }
@@ -149,7 +158,7 @@ func (p *Poller) processEmail(msg *imap.Message, section *imap.BodySectionName, 
 
 	fromAddress := msg.Envelope.From[0].MailboxName + "@" + msg.Envelope.From[0].HostName
 
-	messageText := p.extractMessage(string(body), messageID)
+	messageText := p.extractMessage(m.Header, string(body), messageID)
 	if len(messageText) == 0 {
 		p.api.LogError(fmt.Sprintf("email %s has no message text", messageID))
 		p.deleteMessage(c, seqset, messageID)
@@ -166,7 +175,7 @@ func (p *Poller) processEmail(msg *imap.Message, section *imap.BodySectionName, 
 		return
 	}
 
-	postID, err := p.postIDFromEmailBody(string(body))
+	postID, err := p.postIDFromEmail(m.Header, string(body))
 	if err != nil {
 		var rBatchErr *replyToBatchError
 		if errors.As(err, &rBatchErr) {
@@ -269,6 +278,27 @@ func (p *Poller) deleteMessage(c *client.Client, seqset *imap.SeqSet, messageID 
 	}
 }
 
+// postIDFromEmail finds the post a reply refers to. The link normally appears in the raw message,
+// but inside a base64 part it only appears once the text parts are decoded.
+func (p *Poller) postIDFromEmail(header mail.Header, body string) (string, error) {
+	postID, err := p.postIDFromEmailBody(body)
+
+	var notFound *postIDNotFoundError
+	if !errors.As(err, &notFound) {
+		return postID, err
+	}
+
+	decodedID, decodedErr := p.postIDFromEmailBody(extractors.DecodedText(header, body))
+	if decodedErr == nil {
+		return decodedID, nil
+	}
+	var batch *replyToBatchError
+	if errors.As(decodedErr, &batch) {
+		return "", decodedErr
+	}
+	return postID, err
+}
+
 func (p *Poller) postIDFromEmailBody(emailBody string) (string, error) {
 	var postID string
 
@@ -282,7 +312,7 @@ func (p *Poller) postIDFromEmailBody(emailBody string) (string, error) {
 	}
 
 	if len(matches) == 0 {
-		return "", errors.Errorf("failed to find postID in email body: %v", emailBody)
+		return "", &postIDNotFoundError{body: emailBody}
 	}
 
 	match := matches[0]
@@ -294,7 +324,7 @@ func (p *Poller) postIDFromEmailBody(emailBody string) (string, error) {
 	return postID, nil
 }
 
-func (p *Poller) extractMessage(body string, messageID string) string {
+func (p *Poller) extractMessage(header mail.Header, body string, messageID string) string {
 	var extractor extractors.IExtractor
 
 	clientType := messageID[strings.Index(messageID, "@")+1 : len(messageID)-1]
@@ -305,5 +335,5 @@ func (p *Poller) extractMessage(body string, messageID string) string {
 		extractor = extractors.DefaultExtractor{}
 	}
 
-	return extractor.ExtractMessage(body)
+	return extractor.ExtractMessage(header, body)
 }
